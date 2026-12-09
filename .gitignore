@@ -1,0 +1,17 @@
+# local settings
+config.env
+# build output
+bin/
+# recordings / work dirs
+work/
+*.m4s
+*.mp4
+*.wav
+*.m4a
+logs/
+state/
+# misc
+.DS_Store
+__pycache__/
+*.pyc
+node_modules/

@@ -1,0 +1,67 @@
+#!/bin/zsh
+# almost-live: record this Mac's screen + system audio as 4-second HLS segments and serve them for
+# time-shift viewing (pause / rewind / go live) with a near-live transcript and AI highlight notes.
+#
+#   ./almost-live build                       compile the capture tool (bin/zseg)
+#   ./almost-live start <workdir> <until>     until: HH:MM (today) | +SECONDS | epoch
+#   ./almost-live status                      health summary
+#   ./almost-live stop                        stop recording (flush + ENDED); the server keeps serving the recording
+#   ./almost-live kill                        stop everything (server too)
+#   ./almost-live post <workdir> [--align other.mp4]   export recording.mp4 / highlights.json / transcript.srt
+#
+# Settings: environment variables, or ./config.env (copy config.example.env). See README.md.
+set -u
+ROOT=${0:A:h}; T=$ROOT/tools
+[[ -f $ROOT/config.env ]] && { set -a; source $ROOT/config.env; set +a; }
+: ${AL_SESSION:=almost-live} ${AL_PORT:=8765} ${AL_PYTHON:=python3} ${AL_LANG:=}
+: ${AL_SEG_SEC:=4} ${AL_FPS:=15} ${AL_VBR:=1800000}
+export AL_PORT AL_LANG
+S=$AL_SESSION; ZSEG=${AL_ZSEG_BIN:-$ROOT/bin/zseg}
+
+# tmux windows do not inherit this shell's environment: pass every AL_* variable explicitly
+envargs=(); for kv in ${(f)"$(env | grep '^AL_')"}; do envargs+=(-e "$kv"); done
+envargs+=(-e "PATH=$PATH" -e "ZSEG_BIN=$ZSEG" -e "ZSEG_OPTS=--seg $AL_SEG_SEC --fps $AL_FPS --vbr $AL_VBR")
+
+cmd=${1:-}; shift || true
+case $cmd in
+build)
+  mkdir -p $ROOT/bin
+  swiftc -O -o $ROOT/bin/zseg $T/zseg.swift && echo "built $ROOT/bin/zseg"
+  ;;
+start)
+  (( $# >= 2 )) || { echo "usage: $0 start <workdir> <HH:MM|+SECONDS|epoch>"; exit 2; }
+  W=${1:A}; U=$2
+  if [[ $U == +* ]]; then U=$(( $(date +%s) + ${U#+} ))
+  elif [[ $U == *:* ]]; then U=$(date -j -f "%Y-%m-%d %H:%M" "$(date +%Y-%m-%d) $U" +%s); fi
+  [[ -x $ZSEG ]] || { echo "capture tool not found: $ZSEG (run: $0 build)"; exit 1; }
+  # exact-match the session name (tmux -t does prefix matching otherwise)
+  tmux has-session -t "=$S" 2>/dev/null && { echo "tmux session $S already exists"; exit 1; }
+  mkdir -p $W/logs $W/state
+  echo "$(date '+%F %T') start until=$(date -r $U '+%F %T') work=$W" | tee -a $W/logs/almost-live.log
+  tmux new-session -d -s $S -n capture "${envargs[@]}" "$T/zseg-run.sh $W/ts $U 2>&1 | tee -a $W/logs/zseg.log"
+  tmux new-window -t "=$S:" -n server "${envargs[@]}" "while true; do python3 $T/zserve.py $W 2>&1 | tee -a $W/logs/zserve.log; echo restart; sleep 3; done"
+  tmux new-window -t "=$S:" -n transcribe "${envargs[@]}" "while true; do $AL_PYTHON $T/ztrans.py $W 2>&1 | grep --line-buffered -v Warning | tee -a $W/logs/ztrans.log; [[ \$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get(\"status\"))' $W/state/ztrans.json 2>/dev/null) == done ]] && break; echo restart; sleep 5; done"
+  if [[ ${AL_HIGHLIGHTS:-1} == 1 ]]; then
+    tmux new-window -t "=$S:" -n highlights "${envargs[@]}" "while true; do python3 $T/zhl.py $W --interval ${AL_HL_INTERVAL:-300} 2>&1 | tee -a $W/logs/zhl.log; [[ \$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get(\"status\"))' $W/state/zhl.json 2>/dev/null) == done ]] && break; echo restart; sleep 5; done"
+  fi
+  tmux new-window -t "=$S:" -n metrics "${envargs[@]}" "$T/metrics.sh $W $(( U + 900 ))"
+  tmux new-window -t "=$S:" -n caffeinate "caffeinate -dimsu -t $(( U - $(date +%s) + 900 ))"
+  tmux list-windows -t "=$S" -F '#W'
+  echo "viewer: http://127.0.0.1:$AL_PORT/  (other devices: http://<this Mac's Tailscale IP or name>:$AL_PORT/)"
+  ;;
+stop)
+  pkill -INT -f "^$ZSEG " && echo "SIGINT sent to zseg" || echo "zseg not running"
+  ;;
+kill)
+  pkill -INT -f "^$ZSEG "; sleep 3; tmux kill-session -t "=$S" 2>/dev/null
+  for i in {1..20}; do tmux has-session -t "=$S" 2>/dev/null || break; sleep 0.5; done
+  tmux has-session -t "=$S" 2>/dev/null && { echo "session $S still exists"; exit 1; }; echo killed
+  ;;
+status)
+  curl -s http://127.0.0.1:$AL_PORT/state.json | python3 -c 'import json,sys;s=json.load(sys.stdin);[print(k,"=",s.get(k)) for k in ("ended","runs","segments","live_t","last_segment_age_s","transcript_lag_s","highlights","disk_free_gb")];print("ztrans",s.get("ztrans"));print("zhl",s.get("zhl"))'
+  ;;
+post)
+  $AL_PYTHON $T/zpost.py "$@"
+  ;;
+*) sed -n 2,13p $0; exit 2;;
+esac
